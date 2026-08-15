@@ -1,5 +1,6 @@
 #include "wav.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -35,10 +36,16 @@ std::string read_fourcc(std::ifstream &in) {
     return std::string(buf, 4);
 }
 
-void skip_bytes(std::ifstream &in, std::uint32_t n) {
-    if (!in.seekg(n, std::ios::cur)) {
+void skip_bytes(std::ifstream &in, std::uint64_t n) {
+    if (!in.seekg(static_cast<std::streamoff>(n), std::ios::cur)) {
         throw std::runtime_error("Failed to skip bytes in WAV file");
     }
+}
+
+// RIFF chunks are word-aligned: a chunk with an odd size is followed by a
+// single pad byte that is not counted in the chunk size.
+constexpr std::uint64_t padded(std::uint32_t chunk_size) {
+    return static_cast<std::uint64_t>(chunk_size) + (chunk_size & 1u);
 }
 
 }
@@ -78,7 +85,9 @@ WavFile WavIO::read(const std::string &path) {
             wav.bitsPerSample = read_u16_le(fmt_buf + 14);
 
             if (chunk_size > 16) {
-                skip_bytes(in, chunk_size - 16);
+                skip_bytes(in, padded(chunk_size) - 16);
+            } else if (chunk_size & 1u) {
+                skip_bytes(in, 1);
             }
 
             if (wav.audioFormat != 1) {
@@ -114,7 +123,7 @@ WavFile WavIO::read(const std::string &path) {
             }
             saw_data = true;
         } else {
-            skip_bytes(in, chunk_size);
+            skip_bytes(in, padded(chunk_size));
         }
     }
 
@@ -133,7 +142,14 @@ void WavIO::write(const std::string &path, const WavFile &file) {
         throw std::runtime_error("Writer only supports PCM mono 16-bit");
     }
 
-    const std::uint32_t data_bytes = static_cast<std::uint32_t>(file.samples.size() * sizeof(std::int16_t));
+    // RIFF sizes are 32-bit, so the payload plus the 36-byte header must fit.
+    constexpr std::uint64_t max_data_bytes = 0xFFFFFFFFull - 36u;
+    const std::uint64_t total_bytes = static_cast<std::uint64_t>(file.samples.size()) * sizeof(std::int16_t);
+    if (total_bytes > max_data_bytes) {
+        throw std::runtime_error("Sample data exceeds the 4 GB RIFF/WAV size limit");
+    }
+
+    const std::uint32_t data_bytes = static_cast<std::uint32_t>(total_bytes);
     const std::uint32_t riff_chunk_size = 36 + data_bytes;
 
     std::ofstream out(path, std::ios::binary);
@@ -167,8 +183,18 @@ void WavIO::write(const std::string &path, const WavFile &file) {
     out.write("data", 4);
     write_u32(data_bytes);
 
-    for (std::int16_t sample : file.samples) {
-        write_u16(static_cast<std::uint16_t>(sample));
+    // Serialize in blocks rather than two bytes at a time; at 10^8 samples the
+    // per-call overhead of the naive loop dominates the write.
+    constexpr std::size_t block_samples = 1 << 16;
+    std::vector<char> block(block_samples * 2);
+    for (std::size_t base = 0; base < file.samples.size(); base += block_samples) {
+        const std::size_t count = std::min(block_samples, file.samples.size() - base);
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint16_t v = static_cast<std::uint16_t>(file.samples[base + i]);
+            block[2 * i] = static_cast<char>(v & 0xFF);
+            block[2 * i + 1] = static_cast<char>((v >> 8) & 0xFF);
+        }
+        out.write(block.data(), static_cast<std::streamsize>(count * 2));
     }
 
     if (!out) {

@@ -1,0 +1,18 @@
+# Build artifacts
+build/
+build-cmake/
+cmake-build-*/
+*.o
+*.air
+*.metallib
+
+# Generated audio and benchmark output
+audio/
+output.wav
+benchmark_results.csv
+benchmark_summary.csv
+
+# Editor / OS
+.idea/
+.cache/
+.DS_Store

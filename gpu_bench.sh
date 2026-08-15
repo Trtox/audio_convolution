@@ -1,99 +1,80 @@
 #!/usr/bin/env bash
-set -eo pipefail
+set -euo pipefail
 
-# GPU Benchmark: Run Metal-based GPU convolution for all N sizes
+# GPU-only benchmark across input sizes.
+# Usage: ./gpu_bench.sh [kernel]
 
-SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
-BUILD_DIR="${SRC_DIR}/build"
-mkdir -p "$BUILD_DIR"
+source "$(dirname "$0")/scripts/common.sh"
 
 KERNEL="${1:-0.15,0.2,0.3,0.3,0.2,0.15}"
-SAMPLE_SIZES=(1000 10000 100000 1000000 10000000 100000000 1000000000 10000000000)
+RUNS="${RUNS:-5}"
+WARMUP="${WARMUP:-2}"
+
+# 10^10 samples would be a 20 GB WAV and overflows the 32-bit RIFF size field.
+read -r -a SAMPLE_SIZES <<< "${SAMPLE_SIZES:-1000 10000 100000 1000000 10000000 100000000}"
 
 echo "========================================="
-echo "  GPU Benchmark (Metal, 1 GPU core)"
+echo "  GPU Benchmark (Metal)"
 echo "========================================="
-echo "Kernel: $KERNEL"
-echo "SAMPLE_SIZES: ${SAMPLE_SIZES[@]}"
+echo "Kernel:       $KERNEL"
+echo "Sample sizes: ${SAMPLE_SIZES[*]}"
+echo "Runs:         $RUNS (plus $WARMUP warmup)"
 echo ""
 
-# Build GPU binary
 GPU_BINARY="${BUILD_DIR}/Convolution_GPU"
-echo "GPU_BINARY will be: $GPU_BINARY"
-if [[ ! -f "$GPU_BINARY" ]]; then
-  echo "Building GPU variant..."
-  
-  # First compile Metal shader
-  METAL_LIB="${BUILD_DIR}/default.metallib"
-  if [[ ! -f "$METAL_LIB" ]]; then
-    echo "  Compiling Metal shader..."
-    xcrun -sdk macosx metal \
-      -c "${SRC_DIR}/gpgpu/convolve_gpu_heavy.metal" \
-      -o "${BUILD_DIR}/convolve.air" 2>&1 || { echo "Metal compilation failed!"; exit 1; }
-    
-    xcrun -sdk macosx metallib \
-      "${BUILD_DIR}/convolve.air" \
-      -o "$METAL_LIB" 2>&1 || { echo "Metallib creation failed!"; exit 1; }
-  fi
-  
-  # Compile C++ with Metal frameworks
-  clang++ -std=c++23 -O3 \
-    -fPIC \
-    -fobjc-arc \
-    -framework Metal \
-    -framework Foundation \
-    -I"${SRC_DIR}/src" \
-    "${SRC_DIR}/gpgpu/main.mm" \
-    "${SRC_DIR}/src/wav.cpp" \
-    "${SRC_DIR}/src/cli.cpp" \
-    -o "$GPU_BINARY" 2>&1 || { echo "Build failed!"; exit 1; }
+if ! build_gpu "$GPU_BINARY"; then
+  echo "Error: GPU build unavailable (needs macOS + Xcode command line tools)." >&2
+  exit 1
 fi
-
-# Build generator
-GENERATOR="${BUILD_DIR}/wav_generator"
-if [[ ! -f "$GENERATOR" ]]; then
-  echo "Building wav_generator..."
-  g++-15 -std=c++23 -O2 \
-    -I"${SRC_DIR}/src" \
-    "${SRC_DIR}/src/utilities/wav_generator.cpp" \
-    "${SRC_DIR}/src/wav.cpp" \
-    -o "$GENERATOR" 2>&1 || { echo "Generator build failed!"; exit 1; }
-fi
-
 echo "✓ Binaries ready"
 echo ""
 
-AUDIO_INPUT="${SRC_DIR}/audio/input"
-AUDIO_OUTPUT="${SRC_DIR}/audio/output"
-mkdir -p "$AUDIO_INPUT"
-mkdir -p "$AUDIO_OUTPUT"
+RESULTS_DIR="${SRC_DIR}/results/GPU_Results"
+mkdir -p "$RESULTS_DIR"
+RESULTS_CSV="${RESULTS_DIR}/results.csv"
+SUMMARY_CSV="${RESULTS_DIR}/summary.csv"
+echo "N,Run,TimeMs" > "$RESULTS_CSV"
+echo "N,AvgMs,VarianceMs2" > "$SUMMARY_CSV"
 
-echo "N          | GPU Time (ms)"
-echo "-----------|---------------"
+echo "N            | GPU Time (ms)"
+echo "-------------|---------------"
 
+FAILURES=0
 for N in "${SAMPLE_SIZES[@]}"; do
-  INPUT="${AUDIO_INPUT}/input_${N}.wav"
-  OUTPUT="${AUDIO_OUTPUT}/output_gpu_${N}.wav"
-  
-  # Generate input if needed
-  if [[ ! -f "$INPUT" ]]; then
-    echo "Generating input with N=$N..." >&2
-    "$GENERATOR" "$N" "$INPUT" sine > /dev/null 2>&1
-  fi
-  
-  if [[ ! -f "$INPUT" ]]; then
+  if ! INPUT="$(ensure_input "$N")"; then
+    echo "!! could not prepare input for N=$N" >&2
+    FAILURES=$((FAILURES + 1))
     continue
   fi
-  
-  # Run GPU convolution
-  TIME_MS=$("$GPU_BINARY" -i "$INPUT" -o "$OUTPUT" --kernel "$KERNEL" 2>&1)
-  
-  # Clean up output
+  OUTPUT="${AUDIO_OUTPUT}/output_gpu_${N}.wav"
+
+  if ! RAW="$("$GPU_BINARY" -i "$INPUT" -o "$OUTPUT" --kernel "$KERNEL" \
+                --warmup "$WARMUP" --runs "$RUNS" 2>&1)"; then
+    echo "!! GPU failed at N=$N: $RAW" >&2
+    FAILURES=$((FAILURES + 1))
+    rm -f "$OUTPUT"
+    continue
+  fi
   rm -f "$OUTPUT"
-  
-  # Print result
-  printf "%-10s | %s\n" "$N" "$TIME_MS"
+
+  times=()
+  run=0
+  while IFS= read -r line; do
+    [[ "$line" == *ms ]] || continue
+    run=$((run + 1))
+    t="${line%ms}"
+    times+=("$t")
+    echo "${N},${run},${t}" >> "$RESULTS_CSV"
+  done <<< "$RAW"
+
+  if [[ ${#times[@]} -gt 0 ]]; then
+    read -r avg variance <<< "$(mean_variance "${times[@]}")"
+    echo "${N},${avg},${variance}" >> "$SUMMARY_CSV"
+    printf "%-12s | %s\n" "$N" "$avg"
+  fi
 done
 
 echo ""
-echo "✓ GPU Benchmark complete"
+echo "✓ GPU Benchmark complete -> $RESULTS_CSV"
+[[ $FAILURES -gt 0 ]] && { echo "!! $FAILURES size(s) failed." >&2; exit 1; }
+exit 0

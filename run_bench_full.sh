@@ -1,239 +1,166 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Comprehensive benchmark script testing different input sizes (N)
-# Tests N ∈ {10^3, 10^4, 10^5, 10^6, 10^7, 10^8, 10^9}
+# Comprehensive benchmark across input sizes, optimization levels and threads.
+# Usage: ./run_bench_full.sh [kernel] [runs]
 
-SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$(dirname "$0")/scripts/common.sh"
+
 KERNEL="${1:-0.15,0.2,0.3,0.3,0.2,0.15}"
 RUNS="${2:-5}"
+WARMUP="${WARMUP:-1}"
 
-BUILD_DIR="${SRC_DIR}/build"
-mkdir -p "$BUILD_DIR"
-
-AUDIO_INPUT="${SRC_DIR}/audio/input"
-AUDIO_OUTPUT="${SRC_DIR}/audio/output"
-mkdir -p "$AUDIO_INPUT"
-mkdir -p "$AUDIO_OUTPUT"
-
-RESULTS_ROOT="${SRC_DIR}/results"
+# Overridable so a trial run does not overwrite a previous set of results.
+RESULTS_ROOT="${RESULTS_ROOT:-${SRC_DIR}/results}"
 mkdir -p "$RESULTS_ROOT"
 
-# Sample sizes to test
-SAMPLE_SIZES=(1000 10000 100000 1000000 10000000 100000000 1000000000)
-OPT_LEVELS=(0 1 2 3)
-THREAD_COUNTS=(1 2 4 8 12)
+# 10^9 samples is a 2 GB WAV; keep it opt-in via SAMPLE_SIZES rather than
+# spending hours on it (and silently recording nothing) by default.
+read -r -a SAMPLE_SIZES <<< "${SAMPLE_SIZES:-1000 10000 100000 1000000 10000000 100000000}"
+read -r -a OPT_LEVELS   <<< "${OPT_LEVELS:-0 1 2 3}"
+read -r -a THREAD_COUNTS <<< "${THREAD_COUNTS:-1 2 4 8 12}"
 
 echo "==================================="
 echo "  Full Benchmark Suite"
 echo "==================================="
-echo "Kernel: $KERNEL"
-echo "Runs per config: $RUNS"
-echo "Sample sizes: ${SAMPLE_SIZES[@]}"
+echo "Kernel:        $KERNEL"
+echo "Runs/config:   $RUNS  (plus $WARMUP warmup)"
+echo "Sample sizes:  ${SAMPLE_SIZES[*]}"
 echo ""
 
-# Build generator
-GENERATOR="${BUILD_DIR}/wav_generator"
-if [[ ! -f "$GENERATOR" ]]; then
-  echo "Building wav_generator..."
-  g++-15 -std=c++23 -O2 \
-    -I"${SRC_DIR}/src" \
-    "${SRC_DIR}/src/utilities/wav_generator.cpp" \
-    "${SRC_DIR}/src/wav.cpp" \
-    -o "$GENERATOR"
-fi
-
-# Build all optimization levels
-echo "Building all optimization variants..."
+detect_toolchain
+echo "Building optimization variants..."
 for LEVEL in "${OPT_LEVELS[@]}"; do
-  BINARY="${BUILD_DIR}/Convolution_O${LEVEL}"
-  if [[ ! -f "$BINARY" ]]; then
-    echo "  Building -O${LEVEL}..."
-    g++-15 -std=c++23 -O${LEVEL} \
-      -march=native \
-      -fopenmp \
-      -I"${SRC_DIR}/src" \
-      "${SRC_DIR}/main.cpp" \
-      "${SRC_DIR}/src/wav.cpp" \
-      "${SRC_DIR}/src/convolution.cpp" \
-      "${SRC_DIR}/src/cli.cpp" \
-      -o "$BINARY"
-  fi
+  build_cpu "$LEVEL" "${BUILD_DIR}/Convolution_O${LEVEL}"
 done
 echo "✓ All binaries ready"
 echo ""
 
-# Main benchmark loop
+FAILURES=0
+
 for N in "${SAMPLE_SIZES[@]}"; do
   RESULTS_DIR="${RESULTS_ROOT}/Audio_${N}"
   mkdir -p "$RESULTS_DIR"
-  
-  # Save kernel info
   echo "$KERNEL" > "${RESULTS_DIR}/kernel.txt"
-  
-  # Initialize results CSV for this N
+
   RESULTS_CSV="${RESULTS_DIR}/results.csv"
-  echo "OptLevel,Threads,Run,TimeMs" > "$RESULTS_CSV"
-  
   SUMMARY_CSV="${RESULTS_DIR}/summary.csv"
+  echo "OptLevel,Threads,Run,TimeMs" > "$RESULTS_CSV"
   echo "OptLevel,Threads,AvgMs,VarianceMs2" > "$SUMMARY_CSV"
-  
-  INPUT_WAV="${AUDIO_INPUT}/input_${N}.wav"
-  OUTPUT_WAV="${AUDIO_OUTPUT}/output_${N}.wav"
-  
-  # Generate input file if it doesn't exist
-  if [[ ! -f "$INPUT_WAV" ]]; then
-    echo "Generating input with N=$N samples..."
-    "$GENERATOR" "$N" "$INPUT_WAV" sine
-  else
-    echo "Using existing input: $INPUT_WAV"
+
+  if ! INPUT_WAV="$(ensure_input "$N")"; then
+    echo "!! Could not generate input for N=$N, skipping" >&2
+    FAILURES=$((FAILURES + 1))
+    continue
   fi
-  
+  OUTPUT_WAV="${AUDIO_OUTPUT}/output_${N}.wav"
+
   for LEVEL in "${OPT_LEVELS[@]}"; do
     BINARY="${BUILD_DIR}/Convolution_O${LEVEL}"
-    
+
     for THREADS in "${THREAD_COUNTS[@]}"; do
       echo "=== N=$N, O${LEVEL}, T=${THREADS} ==="
-      
-      times=()
-      for ((run=1; run<=RUNS; run++)); do
-        TIME_MS=$("$BINARY" -i "$INPUT_WAV" -o "$OUTPUT_WAV" --kernel "$KERNEL" --threads "$THREADS" 2>/dev/null || echo "ERROR")
-        
-        if [[ "$TIME_MS" == "ERROR" ]]; then
-          echo "  Run ${run}/${RUNS}: FAILED"
-          continue
-        fi
-        
-        echo "O${LEVEL},${THREADS},${run},${TIME_MS}" >> "$RESULTS_CSV"
-        echo "  Run ${run}/${RUNS}: ${TIME_MS}"
-        
-        # Strip 'ms' suffix
-        TIME_NUM="${TIME_MS//ms/}"
-        times+=("$TIME_NUM")
-        
-        # Clean up output
+
+      # One process launch, RUNS measured iterations after WARMUP unmeasured
+      # ones: the OpenMP thread team and page cache are warm for every
+      # recorded number, and per-run WAV I/O is no longer in the way.
+      if ! RAW="$("$BINARY" -i "$INPUT_WAV" -o "$OUTPUT_WAV" \
+                    --kernel "$KERNEL" --threads "$THREADS" \
+                    --warmup "$WARMUP" --runs "$RUNS" 2>&1)"; then
+        echo "  FAILED: $RAW" >&2
+        FAILURES=$((FAILURES + 1))
         rm -f "$OUTPUT_WAV"
-      done
-      
-      # Calculate stats if we have data
+        continue
+      fi
+
+      times=()
+      run=0
+      while IFS= read -r line; do
+        [[ "$line" == *ms ]] || continue
+        run=$((run + 1))
+        t="${line%ms}"
+        times+=("$t")
+        echo "O${LEVEL},${THREADS},${run},${t}" >> "$RESULTS_CSV"
+        echo "  Run ${run}/${RUNS}: ${t} ms"
+      done <<< "$RAW"
+
+      rm -f "$OUTPUT_WAV"
+
       if [[ ${#times[@]} -gt 0 ]]; then
-        sum=0
-        for t in "${times[@]}"; do
-          sum=$(echo "$sum + $t" | bc -l)
-        done
-        avg=$(echo "scale=6; $sum / ${#times[@]}" | bc -l)
-        
-        sum_sq_diff=0
-        for t in "${times[@]}"; do
-          diff=$(echo "$t - $avg" | bc -l)
-          sq_diff=$(echo "$diff * $diff" | bc -l)
-          sum_sq_diff=$(echo "$sum_sq_diff + $sq_diff" | bc -l)
-        done
-        variance=$(echo "scale=6; $sum_sq_diff / ${#times[@]}" | bc -l)
-        
+        read -r avg variance <<< "$(mean_variance "${times[@]}")"
         echo "O${LEVEL},${THREADS},${avg},${variance}" >> "$SUMMARY_CSV"
         echo "  Average: ${avg} ms, Variance: ${variance} ms^2"
+      else
+        echo "  No timings parsed" >&2
+        FAILURES=$((FAILURES + 1))
       fi
-      
       echo ""
     done
   done
-  
-  echo "✓ Completed N=$N, results saved in ${RESULTS_DIR}"
+
+  echo "✓ Completed N=$N -> ${RESULTS_DIR}"
   echo ""
 done
 
-echo ""
-echo "==================================="
-echo "  CPU Benchmark Complete"
-echo "==================================="
-echo "All results saved in: $RESULTS_ROOT"
-echo "Structure: results/Audio_{N}/results.csv, summary.csv, kernel.txt"
-echo ""
-
-# GPU Benchmark
-echo ""
 echo "==================================="
 echo "  GPU Benchmark (Metal)"
 echo "==================================="
 
-# Build GPU binary
 GPU_BINARY="${BUILD_DIR}/Convolution_GPU"
-if [[ ! -f "$GPU_BINARY" ]]; then
-  echo "Building GPU variant..."
-  
-  # First compile Metal shader
-  METAL_LIB="${BUILD_DIR}/default.metallib"
-  if [[ ! -f "$METAL_LIB" ]]; then
-    echo "  Compiling Metal shader..."
-    xcrun -sdk macosx metal \
-      -c "${SRC_DIR}/gpgpu/convolve_gpu_heavy.metal" \
-      -o "${BUILD_DIR}/convolve.air" 2>&1 || { echo "Metal compilation failed!"; exit 1; }
-    
-    xcrun -sdk macosx metallib \
-      "${BUILD_DIR}/convolve.air" \
-      -o "$METAL_LIB" 2>&1 || { echo "Metallib creation failed!"; exit 1; }
-  fi
-  
-  # Compile C++ with Metal frameworks
-  clang++ -std=c++23 -O3 \
-    -fPIC \
-    -fobjc-arc \
-    -framework Metal \
-    -framework Foundation \
-    -I"${SRC_DIR}/src" \
-    "${SRC_DIR}/gpgpu/main.mm" \
-    "${SRC_DIR}/src/wav.cpp" \
-    "${SRC_DIR}/src/cli.cpp" \
-    -o "$GPU_BINARY" 2>&1 || { echo "GPU build failed!"; exit 1; }
+if build_gpu "$GPU_BINARY"; then
+  GPU_RESULTS_DIR="${RESULTS_ROOT}/GPU_Results"
+  mkdir -p "$GPU_RESULTS_DIR"
+  GPU_RESULTS_CSV="${GPU_RESULTS_DIR}/results.csv"
+  echo "N,Run,TimeMs" > "$GPU_RESULTS_CSV"
+  GPU_SUMMARY_CSV="${GPU_RESULTS_DIR}/summary.csv"
+  echo "N,AvgMs,VarianceMs2" > "$GPU_SUMMARY_CSV"
+
+  echo "N          | GPU Time (ms)"
+  echo "-----------|---------------"
+
+  for N in "${SAMPLE_SIZES[@]}"; do
+    INPUT="${AUDIO_INPUT}/input_${N}.wav"
+    OUTPUT="${AUDIO_OUTPUT}/output_gpu_${N}.wav"
+    [[ -f "$INPUT" ]] || continue
+
+    if ! RAW="$("$GPU_BINARY" -i "$INPUT" -o "$OUTPUT" --kernel "$KERNEL" \
+                  --warmup "$WARMUP" --runs "$RUNS" 2>&1)"; then
+      echo "!! GPU failed at N=$N: $RAW" >&2
+      FAILURES=$((FAILURES + 1))
+      rm -f "$OUTPUT"
+      continue
+    fi
+    rm -f "$OUTPUT"
+
+    times=()
+    run=0
+    while IFS= read -r line; do
+      [[ "$line" == *ms ]] || continue
+      run=$((run + 1))
+      t="${line%ms}"
+      times+=("$t")
+      echo "${N},${run},${t}" >> "$GPU_RESULTS_CSV"
+    done <<< "$RAW"
+
+    if [[ ${#times[@]} -gt 0 ]]; then
+      read -r avg variance <<< "$(mean_variance "${times[@]}")"
+      echo "${N},${avg},${variance}" >> "$GPU_SUMMARY_CSV"
+      printf "%-10s | %s\n" "$N" "$avg"
+    fi
+  done
+  echo ""
+  echo "✓ GPU results -> $GPU_RESULTS_DIR"
+else
+  echo "GPU build unavailable; skipping GPU benchmark." >&2
 fi
 
-echo "✓ GPU Binary ready"
-echo ""
-
-# GPU benchmarking loop
-GPU_RESULTS_DIR="${RESULTS_ROOT}/GPU_Results"
-mkdir -p "$GPU_RESULTS_DIR"
-
-GPU_RESULTS_CSV="${GPU_RESULTS_DIR}/results.csv"
-echo "N,TimeMs" > "$GPU_RESULTS_CSV"
-
-echo "N          | GPU Time (ms)"
-echo "-----------|---------------"
-
-for N in "${SAMPLE_SIZES[@]}"; do
-  INPUT="${AUDIO_INPUT}/input_${N}.wav"
-  OUTPUT="${AUDIO_OUTPUT}/output_gpu_${N}.wav"
-  
-  if [[ ! -f "$INPUT" ]]; then
-    echo "Input N=$N not found, skipping"
-    continue
-  fi
-  
-  # Run GPU convolution
-  TIME_MS=$("$GPU_BINARY" -i "$INPUT" -o "$OUTPUT" --kernel "$KERNEL" 2>&1)
-  
-  # Clean up output
-  rm -f "$OUTPUT"
-  
-  # Save result
-  echo "$N,$TIME_MS" >> "$GPU_RESULTS_CSV"
-  
-  # Print result
-  printf "%-10s | %s\n" "$N" "$TIME_MS"
-done
-
-echo ""
-echo "✓ GPU Benchmark complete"
-echo "GPU results saved to: $GPU_RESULTS_CSV"
 echo ""
 echo "==================================="
 echo "  Full Benchmark Complete"
 echo "==================================="
-echo "CPU results saved in: $RESULTS_ROOT"
-echo "GPU results saved in: $GPU_RESULTS_DIR"
-echo ""
-echo "To generate plots for each N:"
-echo "  for dir in results/Audio_*/; do"
-echo "    python3 plot_results.py \"\${dir}/summary.csv\""
-echo "  done"
+echo "Results in: $RESULTS_ROOT"
+if [[ $FAILURES -gt 0 ]]; then
+  echo "!! $FAILURES configuration(s) failed - see messages above." >&2
+  exit 1
+fi
+echo "Generate plots with:  python3 plot_results.py"

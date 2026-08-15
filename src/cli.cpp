@@ -1,12 +1,13 @@
 #include "cli.hpp"
 
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 
 void CLIParser::printUsage(const char *program_name) {
-    std::cerr << "Usage: " << program_name << " -i <input.wav> -o <output.wav> -k <kernel>\n"
+    std::cerr << "Usage: " << program_name << " -i <input.wav> -o <output.wav> -k <coeffs>\n"
               << "       [--threads <N>] [--warmup <N>] [--runs <N>]\n"
               << "\n"
               << "  -i, --input <path>        Input WAV file (required)\n"
@@ -14,30 +15,56 @@ void CLIParser::printUsage(const char *program_name) {
               << "  -k, --kernel <coeffs>     Kernel coefficients, comma-separated floats\n"
               << "                            Example: --kernel 0.2,0.6,0.2\n"
               << "                            (required)\n"
-              << "  --threads <N>             Number of threads (default: 1)\n"
-              << "  --warmup <N>              Warmup iterations (default: 1)\n"
-              << "  --runs <N>                Measured runs (default: 5)\n";
+              << "  -t, --threads <N>         Number of OpenMP threads (default: 1)\n"
+              << "  --warmup <N>              Unmeasured warmup iterations (default: 0)\n"
+              << "  --runs <N>                Measured runs, one timing per line (default: 1)\n"
+              << "  -h, --help                Show this message\n";
+}
+
+int CLIParser::parseCount(const std::string &value, const char *flag, int minimum) {
+    int parsed = 0;
+    std::size_t consumed = 0;
+    try {
+        parsed = std::stoi(value, &consumed);
+    } catch (const std::exception &) {
+        throw std::invalid_argument(std::string("Invalid ") + flag + " value: " + value);
+    }
+    if (consumed != value.size()) {
+        throw std::invalid_argument(std::string("Invalid ") + flag + " value: " + value);
+    }
+    if (parsed < minimum) {
+        throw std::invalid_argument(std::string(flag) + " must be at least " +
+                                    std::to_string(minimum));
+    }
+    return parsed;
 }
 
 std::vector<float> CLIParser::parseKernel(const std::string &kernel_str) {
     std::vector<float> kernel;
-    std::istringstream iss(kernel_str);
-    std::string token;
 
     std::string processed = kernel_str;
     for (char &c : processed) {
         if (c == ',') c = ' ';
     }
 
-    iss.clear();
-    iss.str(processed);
+    std::istringstream iss(processed);
+    std::string token;
 
     while (iss >> token) {
+        float value = 0.0f;
+        std::size_t consumed = 0;
         try {
-            kernel.push_back(std::stof(token));
-        } catch (const std::exception &ex) {
+            value = std::stof(token, &consumed);
+        } catch (const std::exception &) {
             throw std::invalid_argument("Invalid kernel coefficient: " + token);
         }
+        if (consumed != token.size()) {
+            throw std::invalid_argument("Invalid kernel coefficient: " + token);
+        }
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("Kernel coefficient must be finite: " + token);
+        }
+        kernel.push_back(value);
     }
 
     if (kernel.empty()) {
@@ -56,36 +83,44 @@ CLIArgs CLIParser::parse(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
 
-        if ((arg == "-i" || arg == "--input") && i + 1 < argc) {
+        // Every flag below takes a value; reject a trailing flag with none.
+        const bool needs_value = (arg != "-h" && arg != "--help");
+        if (needs_value && i + 1 >= argc) {
+            throw std::invalid_argument("Missing value for argument: " + arg);
+        }
+
+        if (arg == "-i" || arg == "--input") {
             args.input_path = argv[++i];
             hasInput = true;
-        } else if ((arg == "-o" || arg == "--output") && i + 1 < argc) {
+        } else if (arg == "-o" || arg == "--output") {
             args.output_path = argv[++i];
             hasOutput = true;
-        } else if ((arg == "-k" || arg == "--kernel") && i + 1 < argc) {
+        } else if (arg == "-k" || arg == "--kernel") {
             args.kernel = parseKernel(argv[++i]);
             hasKernel = true;
-        } else if (arg == "--threads" && i + 1 < argc) {
-            try {
-                args.num_threads = std::stoi(argv[++i]);
-            } catch (const std::exception &ex) {
-                throw std::invalid_argument("Invalid --threads value");
-            }
+        } else if (arg == "-t" || arg == "--threads") {
+            args.num_threads = parseCount(argv[++i], "--threads", 1);
+        } else if (arg == "--warmup") {
+            args.warmup = parseCount(argv[++i], "--warmup", 0);
+        } else if (arg == "--runs") {
+            args.runs = parseCount(argv[++i], "--runs", 1);
         } else if (arg == "-h" || arg == "--help") {
-            printUsage(argv[0]);
-            throw std::runtime_error("Help requested");
+            args.help_requested = true;
+            return args;
         } else {
             throw std::invalid_argument("Unknown argument: " + arg);
         }
     }
 
-    if (!hasInput)
-        args.input_path = "input.wav";
+    if (!hasInput) {
+        throw std::invalid_argument("Missing required argument: -i/--input");
+    }
+    if (!hasOutput) {
+        throw std::invalid_argument("Missing required argument: -o/--output");
+    }
+    if (!hasKernel) {
+        throw std::invalid_argument("Missing required argument: -k/--kernel");
+    }
 
-    if (!hasOutput)
-        args.output_path = "output.wav";
-
-    if (!hasKernel)
-        args.kernel = {1};
     return args;
 }
